@@ -1,0 +1,208 @@
+# Copy-ready GitHub Actions workflow template for Windows-first domestic Linux desktop apps
+# (Kylin V10 SP1 / aarch64 & UnionTech UOS 20 / x86_64; GLIBC <= 2.28 / GLIBCXX <= 3.4.25).
+#
+# Adapt the placeholders marked TODO before committing to .github/workflows/domestic-linux.yml.
+# Copy the helper scripts from domestic-linux-desktop/scripts/ into .github/scripts/ (keep LF endings!).
+
+name: Domestic Linux CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  APP_NAME: my-app          # TODO: binary / package name
+  APP_VERSION: "0.1.0"      # TODO: derive from tag or Cargo.toml / package.json
+  MAX_GLIBC: "2.28"
+  MAX_GLIBCXX: "3.4.25"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Cross-arch build & Linux packaging (x86_64 + aarch64)
+  #
+  # IMPORTANT:
+  # - NEVER ship binaries compiled natively against ubuntu-latest (Ubuntu 24.04, glibc 2.39).
+  # - ALWAYS archive into .deb or .tar.gz inside Linux BEFORE actions/upload-artifact@v4!
+  #   Uploading raw unpacked binaries across jobs can drop +x, 4755 SUID, and symlinks.
+  # ---------------------------------------------------------------------------
+  build-linux:
+    name: Build (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+            rust_target: x86_64-unknown-linux-gnu.2.28
+          - arch: aarch64
+            deb_arch: arm64
+            rust_target: aarch64-unknown-linux-gnu.2.28
+    steps:
+      - uses: actions/checkout@v4
+
+      # --- Option A: Rust / Slint / light C deps (fast cross-compile via cargo-zigbuild) ---
+      # Uncomment if building a Rust app:
+      # - uses: dtolnay/rust-toolchain@stable
+      #   with:
+      #     targets: x86_64-unknown-linux-gnu,aarch64-unknown-linux-gnu
+      # - uses: mlugg/setup-zig@v2
+      #   with:
+      #     version: 0.13.0
+      # - run: cargo install cargo-zigbuild --locked
+      # - name: Build release binary locked to glibc 2.28
+      #   run: cargo zigbuild --release --target "${{ matrix.rust_target }}"
+
+      # --- Option B: C/C++/Qt/Electron/heavy C bindings ---
+      # Build inside quay.io/pypa/manylinux_2_28_x86_64 (or aarch64) OR a custom debian:10 container
+      # so BOTH GLIBC <= 2.28 and GLIBCXX <= 3.4.25 are guaranteed.
+      # For debian:10 (EOL), repoint apt to archive.debian.org:
+      #   sed -i 's|deb.debian.org/debian|archive.debian.org/debian|g' /etc/apt/sources.list
+      #   sed -i '/security.debian.org/d; /buster-updates/d' /etc/apt/sources.list
+      #   apt-get -o Acquire::Check-Valid-Until=false update
+
+      - name: TODO - Replace with project build & package step
+        run: |
+          echo "Build ${APP_NAME} for ${{ matrix.arch }} (${{ matrix.deb_arch }})"
+          mkdir -p "dist/${{ matrix.arch }}"
+          # TODO: Assemble .deb (preferred) or versioned .tar.gz inside Linux ext4:
+          #   dist/${{ matrix.arch }}/${APP_NAME}_${APP_VERSION}_${{ matrix.deb_arch }}.deb
+          #   dist/${{ matrix.arch }}/${APP_NAME}-v${APP_VERSION}-linux-${{ matrix.arch }}.tar.gz
+
+      - name: Upload packaged Linux artifacts (.deb / .tar.gz only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-pkg-${{ matrix.arch }}
+          path: dist/${{ matrix.arch }}/*
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # 2. Bundle & ELF ABI gate (CRLF, broken symlinks, .desktop, 22x22 icon, GLIBC/GLIBCXX)
+  # ---------------------------------------------------------------------------
+  bundle-gate:
+    name: Bundle & ABI Gate (${{ matrix.arch }})
+    needs: build-linux
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            deb_arch: amd64
+          - arch: aarch64
+            deb_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-pkg-${{ matrix.arch }}
+          path: pkg
+
+      - name: Install inspection tools
+        run: sudo apt-get update && sudo apt-get install -y binutils file desktop-file-utils
+
+      - name: Unpack and run verify-release-bundle.sh
+        run: |
+          mkdir -p unpacked
+          if ls pkg/*.deb >/dev/null 2>&1; then
+            DEB_FILE="$(ls pkg/*.deb | head -n 1)"
+            dpkg-deb -R "$DEB_FILE" unpacked
+          elif ls pkg/*.tar.gz >/dev/null 2>&1; then
+            tar -xzf "$(ls pkg/*.tar.gz | head -n 1)" -C unpacked
+          else
+            echo "ERROR: no .deb or .tar.gz found in pkg/" >&2
+            exit 1
+          fi
+          bash .github/scripts/verify-release-bundle.sh unpacked "$MAX_GLIBC" "$MAX_GLIBCXX"
+
+  # ---------------------------------------------------------------------------
+  # 3. Minimal Debian 10 (glibc 2.28) headless Xvfb + D-Bus + kill -9 smoke test
+  #    Intentionally omits zenity/kdialog/xdg-desktop-portal/GPU to match stripped UOS 20.
+  # ---------------------------------------------------------------------------
+  smoke-test-debian10-x64:
+    name: Smoke Test (Debian 10 / glibc 2.28 / x86_64)
+    needs: bundle-gate
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-pkg-x86_64
+          path: /tmp/pkg
+
+      - name: Configure archive.debian.org and install minimal Xvfb smoke deps
+        run: |
+          sed -i 's|http://deb.debian.org/debian|http://archive.debian.org/debian|g' /etc/apt/sources.list
+          sed -i '/security.debian.org/d; /buster-updates/d' /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            xvfb xauth dbus dbus-x11 openbox x11-utils imagemagick ca-certificates libfontconfig1
+
+      - name: Install package, run Xvfb smoke + kill -9 relaunch, uninstall cleanly
+        run: |
+          mkdir -p /tmp/smoke-out
+          if ls /tmp/pkg/*.deb >/dev/null 2>&1; then
+            DEB_FILE="$(ls /tmp/pkg/*.deb | head -n 1)"
+            dpkg -i "$DEB_FILE" || apt-get -o Acquire::Check-Valid-Until=false install -f -y
+            APP_BIN="/usr/bin/${APP_NAME}"
+            "$APP_BIN" --help > /tmp/smoke-out/help.txt 2>&1 || true
+            bash .github/scripts/ci-xvfb-smoke.sh "$APP_BIN" /tmp/smoke-out
+            dpkg -r "$APP_NAME"
+            dpkg -P "$APP_NAME"
+          elif ls /tmp/pkg/*.tar.gz >/dev/null 2>&1; then
+            mkdir -p /tmp/app
+            tar -xzf "$(ls /tmp/pkg/*.tar.gz | head -n 1)" -C /tmp/app
+            APP_BIN="$(find /tmp/app -maxdepth 3 -type f -name "$APP_NAME" | head -n 1)"
+            bash .github/scripts/ci-xvfb-smoke.sh "$APP_BIN" /tmp/smoke-out
+          else
+            echo "ERROR: no .deb or .tar.gz found in /tmp/pkg" >&2
+            exit 1
+          fi
+
+      - name: Upload smoke screenshots & diagnostics (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-artifacts-debian10-x64
+          path: /tmp/smoke-out/**
+          if-no-files-found: warn
+
+  # --- Optional ARM64 smoke test ---
+  # Option 1 (recommended, fast): native ARM64 runner (`runs-on: ubuntu-24.04-arm`, same container: debian:10)
+  # Option 2 (fallback on x86_64 runner): docker/setup-qemu-action@v3 + `docker run --platform linux/arm64 debian:10 ...`
+
+  # ---------------------------------------------------------------------------
+  # 4. Tag release: bundle a one-shot field-test kit for rare Kylin/UOS access
+  # ---------------------------------------------------------------------------
+  release-field-kit:
+    name: Assemble Field Test Kit
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [bundle-gate, smoke-test-debian10-x64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-pkg-*
+          path: kit/packages
+          merge-multiple: true
+
+      - name: Add collect-env-info.sh and SHA256SUMS.txt
+        run: |
+          cp .github/scripts/collect-env-info.sh kit/collect-env-info.sh
+          chmod +x kit/collect-env-info.sh
+          (cd kit/packages && sha256sum * > ../SHA256SUMS.txt)
+          tar -czf "field-test-kit-${GITHUB_REF_NAME}.tar.gz" kit/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: field-test-kit-${{ github.ref_name }}
+          path: field-test-kit-*.tar.gz
